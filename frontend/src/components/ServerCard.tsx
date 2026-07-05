@@ -226,7 +226,11 @@ const ServerCard: React.FC<ServerCardProps> = React.memo(({ server, onToggle, on
     setLoadingTools(true);
     try {
       const response = await axios.get(`/api/tools${server.path}`);
-      setTools(response.data.tools || []);
+      const nextTools = response.data.tools || [];
+      setTools(nextTools);
+      if (onServerUpdate && typeof response.data.num_tools === 'number') {
+        onServerUpdate(server.path, { num_tools: response.data.num_tools });
+      }
       setShowTools(true);
     } catch (error) {
       console.error('Failed to fetch tools:', error);
@@ -236,7 +240,7 @@ const ServerCard: React.FC<ServerCardProps> = React.memo(({ server, onToggle, on
     } finally {
       setLoadingTools(false);
     }
-  }, [server.path, loadingTools, onShowToast]);
+  }, [server.path, loadingTools, onShowToast, onServerUpdate]);
 
   const handleRefreshHealth = useCallback(async () => {
     if (loadingRefresh) return;
@@ -443,6 +447,9 @@ const ServerCard: React.FC<ServerCardProps> = React.memo(({ server, onToggle, on
   const ardSourceUrl = server.ard_source_url || server.sync_metadata?.upstream_path;
 
   const health = serverHealthDot(server.status, isLocal);
+  const canOpenTools =
+    (server.num_tools || 0) > 0 ||
+    (server.enabled && (server.status === 'healthy' || server.status === 'healthy-auth-expired'));
 
   return (
     <>
@@ -686,7 +693,7 @@ const ServerCard: React.FC<ServerCardProps> = React.memo(({ server, onToggle, on
               <div />
             ) : (
             <div className="flex items-center gap-2">
-              {(server.num_tools || 0) > 0 ? (
+              {canOpenTools ? (
                 <button
                   onClick={handleViewTools}
                   disabled={loadingTools}

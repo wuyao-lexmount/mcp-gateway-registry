@@ -735,6 +735,74 @@ class TestGetServersJSON:
         assert "Invalid status" in response.json()["detail"]
 
 
+@pytest.mark.unit
+@pytest.mark.api
+@pytest.mark.servers
+@pytest.mark.asyncio
+async def test_get_service_tools_uses_user_egress_token(monkeypatch, admin_user_context):
+    """OAuth-user backends need the current user's vaulted token for tools/list."""
+    from registry.api import server_routes
+    from registry.core import mcp_client as mcp_client_module
+    user_context = {**admin_user_context, "auth_method": "keycloak"}
+
+    server_info = {
+        "server_name": "Feishu MCP",
+        "path": "/feishu-mcp",
+        "proxy_pass_url": "https://feishu-mcp.dev.lexmount.net/mcp/",
+        "supported_transports": ["streamable-http"],
+        "egress_auth_mode": "oauth_user",
+        "egress_oauth": {"provider": "custom", "client_id": "feishu-client"},
+        "num_tools": 0,
+        "tool_list": [],
+    }
+
+    mock_server_service = MagicMock()
+    mock_server_service.get_server_info = AsyncMock(return_value=server_info)
+    mock_server_service.is_service_enabled = AsyncMock(return_value=True)
+    mock_server_service.update_server = AsyncMock(return_value=True)
+    monkeypatch.setattr(server_routes, "server_service", mock_server_service)
+    monkeypatch.setattr(server_routes.settings, "egress_auth_enabled", True)
+
+    token_calls = []
+
+    class FakeEgressService:
+        async def get_valid_token(self, **kwargs):
+            token_calls.append(kwargs)
+            return "feishu-user-token"
+
+    monkeypatch.setattr(
+        "registry.egress_auth.factory.get_egress_auth_service",
+        lambda: FakeEgressService(),
+    )
+
+    mock_mcp_client = MagicMock()
+    mock_mcp_client.get_tools_from_server_with_server_info = AsyncMock(
+        return_value=[{"name": "wiki_v1_node_search", "description": "Search wiki"}]
+    )
+    monkeypatch.setattr(mcp_client_module, "mcp_client_service", mock_mcp_client)
+
+    with (
+        patch("registry.services.scope_service.update_server_scopes", new_callable=AsyncMock),
+        patch("registry.repositories.factory.get_search_repository") as mock_search_factory,
+    ):
+        mock_search_factory.return_value.index_server = AsyncMock()
+        result = await server_routes.get_service_tools("/feishu-mcp", user_context)
+
+    assert result["num_tools"] == 1
+    assert result["tools"][0]["name"] == "wiki_v1_node_search"
+    assert token_calls[0]["auth_method"] == "oauth2"
+    assert token_calls[0]["user_id"] == "admin"
+    assert token_calls[0]["server_path"] == "/feishu-mcp"
+    mock_mcp_client.get_tools_from_server_with_server_info.assert_awaited_once()
+    assert (
+        mock_mcp_client.get_tools_from_server_with_server_info.await_args.kwargs["extra_headers"]
+        == {"Authorization": "Bearer feishu-user-token"}
+    )
+    updated_doc = mock_server_service.update_server.await_args.args[1]
+    assert updated_doc["num_tools"] == 1
+    assert updated_doc["tool_list"][0]["name"] == "wiki_v1_node_search"
+
+
 # =============================================================================
 # TEST POST /toggle/{service_path:path} - Toggle Service
 # =============================================================================

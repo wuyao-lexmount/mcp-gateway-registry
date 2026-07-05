@@ -105,7 +105,10 @@ def normalize_sse_endpoint_url(endpoint_url: str) -> str:
 import httpx
 
 
-def _build_headers_for_server(server_info: dict = None) -> dict[str, str]:
+def _build_headers_for_server(
+    server_info: dict = None,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, str]:
     """
     Build HTTP headers for server requests by merging server-specific headers.
 
@@ -171,6 +174,9 @@ def _build_headers_for_server(server_info: dict = None) -> dict[str, str]:
                     f"'{server_info.get('service_path', 'unknown')}'. "
                     f"MCP client will proceed without auth."
                 )
+
+    if extra_headers:
+        headers.update({k: v for k, v in extra_headers.items() if v})
 
     return headers
 
@@ -330,7 +336,11 @@ async def get_tools_from_server_with_transport(
         return None
 
 
-async def _get_tools_streamable_http(base_url: str, server_info: dict = None) -> list[dict] | None:
+async def _get_tools_streamable_http(
+    base_url: str,
+    server_info: dict = None,
+    extra_headers: dict[str, str] | None = None,
+) -> list[dict] | None:
     """Get tools using streamable-http transport"""
     # Check if server_info has explicit mcp_endpoint
     explicit_endpoint = server_info.get("mcp_endpoint") if server_info else None
@@ -343,7 +353,7 @@ async def _get_tools_streamable_http(base_url: str, server_info: dict = None) ->
         return None
 
     # Build headers for the server
-    headers = _build_headers_for_server(server_info)
+    headers = _build_headers_for_server(server_info, extra_headers)
 
     # If explicit endpoint is provided, use it directly (single attempt)
     if explicit_endpoint:
@@ -448,7 +458,11 @@ async def _get_tools_streamable_http(base_url: str, server_info: dict = None) ->
     return None
 
 
-async def _get_tools_sse(base_url: str, server_info: dict = None) -> list[dict] | None:
+async def _get_tools_sse(
+    base_url: str,
+    server_info: dict = None,
+    extra_headers: dict[str, str] | None = None,
+) -> list[dict] | None:
     """Get tools using SSE transport (legacy method with patches)"""
     # Check if server_info has explicit sse_endpoint
     explicit_endpoint = server_info.get("sse_endpoint") if server_info else None
@@ -470,7 +484,7 @@ async def _get_tools_sse(base_url: str, server_info: dict = None) -> list[dict] 
         return None
 
     # Build headers for the server
-    headers = _build_headers_for_server(server_info)
+    headers = _build_headers_for_server(server_info, extra_headers)
 
     try:
         # Monkey patch httpx to fix mount path issues (legacy SSE support)
@@ -588,7 +602,9 @@ def _extract_tool_details(tools_response) -> list[dict]:
 
 
 async def get_tools_from_server_with_server_info(
-    base_url: str, server_info: dict = None
+    base_url: str,
+    server_info: dict = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> list[dict] | None:
     """
     Get tools from server using server configuration to determine optimal transport.
@@ -615,9 +631,9 @@ async def get_tools_from_server_with_server_info(
 
     try:
         if transport == "streamable-http":
-            return await _get_tools_streamable_http(base_url, server_info)
+            return await _get_tools_streamable_http(base_url, server_info, extra_headers)
         elif transport == "sse":
-            return await _get_tools_sse(base_url, server_info)
+            return await _get_tools_sse(base_url, server_info, extra_headers)
         else:
             logger.error(f"Unsupported transport type: {transport}")
             return None
@@ -630,7 +646,9 @@ async def get_tools_from_server_with_server_info(
 
 
 async def get_mcp_connection_result(
-    base_url: str, server_info: dict = None
+    base_url: str,
+    server_info: dict = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> MCPConnectionResult | None:
     """
     Connect to MCP server and return both tools and server info.
@@ -664,7 +682,7 @@ async def get_mcp_connection_result(
     logger.info(f"Getting MCP connection result from {base_url} using {transport} transport...")
 
     # Build headers for the server
-    headers = _build_headers_for_server(server_info)
+    headers = _build_headers_for_server(server_info, extra_headers)
 
     if explicit_endpoint:
         mcp_url = explicit_endpoint
@@ -775,16 +793,24 @@ class MCPClientService:
     """Service wrapper for the MCP client function to maintain compatibility."""
 
     async def get_tools_from_server_with_server_info(
-        self, base_url: str, server_info: dict = None
+        self,
+        base_url: str,
+        server_info: dict = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> list[dict] | None:
         """Wrapper method that uses server configuration for transport selection."""
-        return await get_tools_from_server_with_server_info(base_url, server_info)
+        return await get_tools_from_server_with_server_info(
+            base_url, server_info, extra_headers=extra_headers
+        )
 
     async def get_mcp_connection_result(
-        self, base_url: str, server_info: dict = None
+        self,
+        base_url: str,
+        server_info: dict = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> MCPConnectionResult | None:
         """Get both tools and server info from MCP server."""
-        return await get_mcp_connection_result(base_url, server_info)
+        return await get_mcp_connection_result(base_url, server_info, extra_headers=extra_headers)
 
 
 # Global MCP client service instance

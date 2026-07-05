@@ -205,6 +205,22 @@ def test_build_headers_for_server_empty_headers():
     assert "Content-Type" in headers
 
 
+@pytest.mark.unit
+def test_build_headers_for_server_extra_headers_override():
+    """Per-request headers are applied last for per-user egress token injection."""
+    server_info = {
+        "headers": [{"Authorization": "Bearer stale"}],
+    }
+
+    headers = _build_headers_for_server(
+        server_info,
+        extra_headers={"Authorization": "Bearer user-token", "X-Skip": ""},
+    )
+
+    assert headers["Authorization"] == "Bearer user-token"
+    assert "X-Skip" not in headers
+
+
 # =============================================================================
 # DETECT_SERVER_TRANSPORT TESTS
 # =============================================================================
@@ -765,7 +781,7 @@ async def test_mcp_client_service_wrapper(mock_server_info):
     ) as mock_get:
         result = await service.get_tools_from_server_with_server_info(url, mock_server_info)
 
-        mock_get.assert_awaited_once_with(url, mock_server_info)
+        mock_get.assert_awaited_once_with(url, mock_server_info, extra_headers=None)
         assert len(result) == 1
         assert result[0]["name"] == "tool1"
 

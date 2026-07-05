@@ -167,6 +167,124 @@ def _normalize_health_status(raw_status: Any) -> Any:
     return raw_status
 
 
+async def _build_user_egress_headers(
+    service_path: str,
+    server_info: dict,
+    user_context: dict,
+) -> dict[str, str] | None:
+    """Return per-user egress auth headers for live MCP discovery, if configured.
+
+    The normal MCP proxy path injects this token in auth_server. Registry UI
+    discovery calls the upstream directly, so it must perform the same vault
+    lookup or OAuth-backed servers appear healthy but list zero tools.
+    """
+    if (
+        not settings.egress_auth_enabled
+        or server_info.get("egress_auth_mode") != "oauth_user"
+        or not server_info.get("egress_oauth")
+    ):
+        return None
+
+    from registry.egress_auth.factory import get_egress_auth_service
+    from registry.egress_auth.service import canonical_auth_method, is_per_user_auth_method
+
+    auth_method = canonical_auth_method({"method": user_context.get("auth_method") or ""})
+    user_id = user_context.get("username") or ""
+
+    if not user_id or not is_per_user_auth_method(auth_method):
+        logger.info(
+            "Skipping per-user egress tool discovery for %s: caller is not a "
+            "per-user principal (auth_method=%r)",
+            service_path,
+            auth_method,
+        )
+        return None
+
+    access_token = await get_egress_auth_service().get_valid_token(
+        auth_method=auth_method,
+        user_id=user_id,
+        server_path=service_path,
+        egress_oauth=server_info["egress_oauth"],
+    )
+    if not access_token:
+        logger.info(
+            "No vaulted egress token available for user=%s server=%s during "
+            "tool discovery",
+            user_id,
+            service_path,
+        )
+        return None
+
+    return {"Authorization": f"Bearer {access_token}"}
+
+
+async def _persist_discovered_tools(
+    service_path: str,
+    server_info: dict,
+    tool_list: list[dict],
+    *,
+    is_enabled: bool,
+    mcp_server_info: dict | None = None,
+) -> None:
+    """Persist live MCP tool discovery results and refresh dependent indexes."""
+    new_tool_count = len(tool_list)
+    current_tool_count = server_info.get("num_tools", 0)
+    current_mcp_version = server_info.get("mcp_server_version")
+    new_mcp_version = mcp_server_info.get("version") if mcp_server_info else None
+
+    if (
+        current_tool_count == new_tool_count
+        and server_info.get("tool_list") == tool_list
+        and current_mcp_version == new_mcp_version
+    ):
+        return
+
+    logger.info(f"Updating tool list for {service_path}. New count: {new_tool_count}")
+    updated_server_info = server_info.copy()
+    updated_server_info["tool_list"] = tool_list
+    updated_server_info["num_tools"] = new_tool_count
+
+    if mcp_server_info:
+        if mcp_server_info.get("version"):
+            new_ver = mcp_server_info["version"]
+            if current_mcp_version and current_mcp_version != new_ver:
+                updated_server_info["mcp_server_version_previous"] = current_mcp_version
+                updated_server_info["mcp_server_version_updated_at"] = (
+                    datetime.now(UTC).isoformat()
+                )
+            updated_server_info["mcp_server_version"] = new_ver
+        if mcp_server_info.get("name"):
+            updated_server_info["mcp_server_name"] = mcp_server_info["name"]
+
+    success = await server_service.update_server(service_path, updated_server_info)
+    if not success:
+        logger.error(f"Failed to save updated tool list for {service_path}")
+        return
+
+    logger.info(f"Successfully updated tool list for {service_path}")
+
+    try:
+        from ..services.scope_service import update_server_scopes
+
+        tool_names = [tool["name"] for tool in tool_list if "name" in tool]
+        await update_server_scopes(
+            service_path,
+            server_info.get("server_name", "Unknown"),
+            tool_names,
+        )
+    except Exception as e:
+        logger.warning(f"Failed to update scopes for {service_path}: {e}")
+
+    try:
+        from ..repositories.factory import get_search_repository
+
+        search_repo = get_search_repository()
+        await search_repo.index_server(service_path, updated_server_info, is_enabled)
+        logger.info(f"Updated search index for {service_path}")
+    except Exception as e:
+        logger.warning(f"Failed to update search index for {service_path}: {e}")
+
+
 def _validate_visibility_and_groups(
     visibility: str,
     allowed_groups: str | None,
@@ -2786,8 +2904,10 @@ async def get_service_tools(
 
         return {"service_path": "all", "tools": all_tools, "servers": all_servers_tools}
 
-    # Handle specific server case - fetch live tools from MCP server
-    server_info = await server_service.get_server_info(service_path)
+    # Handle specific server case - fetch live tools from MCP server. Include
+    # encrypted egress config so OAuth-backed servers can vend the current
+    # user's vaulted upstream token for discovery.
+    server_info = await server_service.get_server_info(service_path, include_credentials=True)
     if not server_info:
         raise HTTPException(status_code=404, detail="Service path not registered")
 
@@ -2816,9 +2936,13 @@ async def get_service_tools(
     logger.info(f"Fetching live tools for {service_path} from {proxy_pass_url}")
 
     try:
+        extra_headers = await _build_user_egress_headers(
+            service_path, server_info, user_context
+        )
+
         # Call MCP client to fetch fresh tools using server configuration
         tool_list = await mcp_client_service.get_tools_from_server_with_server_info(
-            proxy_pass_url, server_info
+            proxy_pass_url, server_info, extra_headers=extra_headers
         )
 
         if tool_list is None:
@@ -2837,6 +2961,7 @@ async def get_service_tools(
                 return {
                     "service_path": service_path,
                     "tools": cached_filtered,
+                    "num_tools": len(cached_filtered),
                     "cached": True,
                 }
             raise HTTPException(
@@ -2844,34 +2969,12 @@ async def get_service_tools(
                 detail="Failed to fetch tools from MCP server. Service may be unhealthy.",
             )
 
-        # Update the server registry with the fresh tools
-        new_tool_count = len(tool_list)
-        current_tool_count = server_info.get("num_tools", 0)
-
-        if current_tool_count != new_tool_count or server_info.get("tool_list") != tool_list:
-            logger.info(f"Updating tool list for {service_path}. New count: {new_tool_count}")
-
-            # Update server info with fresh tools
-            updated_server_info = server_info.copy()
-            updated_server_info["tool_list"] = tool_list
-            updated_server_info["num_tools"] = new_tool_count
-
-            # Save updated server info
-            success = await server_service.update_server(service_path, updated_server_info)
-            if success:
-                logger.info(f"Successfully updated tool list for {service_path}")
-
-                # Update DocumentDB search index with new tool data
-                try:
-                    from ..repositories.factory import get_search_repository
-
-                    search_repo = get_search_repository()
-                    await search_repo.index_server(service_path, updated_server_info, is_enabled)
-                except Exception as e:
-                    logger.warning(f"Failed to update search index for {service_path}: {e}")
-                logger.info(f"Updated search index for {service_path}")
-            else:
-                logger.error(f"Failed to save updated tool list for {service_path}")
+        await _persist_discovered_tools(
+            service_path,
+            server_info,
+            tool_list,
+            is_enabled=is_enabled,
+        )
 
         # Issue #1026: filter live tools before returning
         filtered_tools = filter_tools_for_user(
@@ -2881,7 +2984,12 @@ async def get_service_tools(
             endpoint="tools_service",
             server_path=service_path,
         )
-        return {"service_path": service_path, "tools": filtered_tools, "cached": False}
+        return {
+            "service_path": service_path,
+            "tools": filtered_tools,
+            "num_tools": len(filtered_tools),
+            "cached": False,
+        }
 
     except HTTPException:
         # Re-raise HTTP exceptions as-is
@@ -2902,7 +3010,12 @@ async def get_service_tools(
                 endpoint="tools_service",
                 server_path=service_path,
             )
-            return {"service_path": service_path, "tools": cached_filtered, "cached": True}
+            return {
+                "service_path": service_path,
+                "tools": cached_filtered,
+                "num_tools": len(cached_filtered),
+                "cached": True,
+            }
         raise HTTPException(status_code=500, detail="Error fetching tools")
 
 
@@ -2994,6 +3107,48 @@ async def refresh_service(service_path: str, user_context: Annotated[dict, Depen
         await health_service.broadcast_health_update(service_path)
         raise HTTPException(status_code=500, detail=f"Refresh check failed: {e}")
 
+    refreshed_num_tools = server_info.get("num_tools", 0)
+    if health_status == HealthStatus.HEALTHY:
+        try:
+            from ..core.mcp_client import mcp_client_service
+
+            server_info_with_credentials = await server_service.get_server_info(
+                service_path, include_credentials=True
+            )
+            if server_info_with_credentials:
+                extra_headers = await _build_user_egress_headers(
+                    service_path,
+                    server_info_with_credentials,
+                    user_context,
+                )
+                connection_result = await mcp_client_service.get_mcp_connection_result(
+                    proxy_pass_url,
+                    server_info_with_credentials,
+                    extra_headers=extra_headers,
+                )
+                tool_list = connection_result.get("tools") if connection_result else None
+                mcp_server_info = (
+                    connection_result.get("server_info") if connection_result else None
+                )
+                if tool_list is not None:
+                    await _persist_discovered_tools(
+                        service_path,
+                        server_info_with_credentials,
+                        tool_list,
+                        is_enabled=True,
+                        mcp_server_info=mcp_server_info,
+                    )
+                    filtered_tools = filter_tools_for_user(
+                        server_info_with_credentials.get("server_name", ""),
+                        tool_list,
+                        user_context,
+                        endpoint="refresh_service",
+                        server_path=service_path,
+                    )
+                    refreshed_num_tools = len(filtered_tools)
+        except Exception as e:
+            logger.warning(f"Refresh health succeeded but tool refresh failed for {service_path}: {e}")
+
     # Update DocumentDB search index
     try:
         from ..repositories.factory import get_search_repository
@@ -3012,7 +3167,7 @@ async def refresh_service(service_path: str, user_context: Annotated[dict, Depen
         "service_path": service_path,
         "status": health_status,
         "last_checked_iso": last_checked_iso,
-        "num_tools": server_info.get("num_tools", 0),
+        "num_tools": refreshed_num_tools,
     }
 
 
